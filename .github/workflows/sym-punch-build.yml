@@ -739,6 +739,11 @@ jobs:
     name: build patched hbbs (linux x86_64)
     runs-on: ubuntu-22.04
     steps:
+      - name: Checkout build scripts and patches
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: patches-src
+
       - name: Checkout rustdesk-server
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -760,8 +765,8 @@ jobs:
       - name: Apply symmetric UDP punch server patches
         working-directory: server
         run: |
-          git apply ../patches-server/03-server-proto.patch ../patches-server/04-hbbs-src.patch
-          python3 ../patches-server/fix_server_lock.py .
+          git apply ../patches-src/patches-server/03-server-proto.patch ../patches-src/patches-server/04-hbbs-src.patch
+          python3 ../patches-src/patches-server/fix_server_lock.py .
 
       - name: Build hbbs
         working-directory: server
