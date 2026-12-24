@@ -1043,9 +1043,9 @@ impl Client {
                             }
                         } else {
             log::info!(
-                "punch response recv: nat_type={}, udp_port={}, relay_server={}, failure={:?}",
-                ph.nat_type.value(),
-                ph.udp_port,
+                "punch response recv: nat_type={}, upnp_port={}, relay_server={}, failure={:?}",
+                ph.nat_type().value(),
+                ph.upnp_port,
                 ph.relay_server,
                 ph.failure.enum_value()
             );
@@ -1483,7 +1483,7 @@ impl Client {
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
         if sym_udp_plan.is_some() {
-            connect_timeout = Duration::from_millis(15_000);
+            connect_timeout = 15_000;
         } else if is_local || peer_nat_type == NatType::SYMMETRIC {
             connect_timeout = MIN;
         } else {
