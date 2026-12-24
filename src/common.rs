@@ -2955,22 +2955,45 @@ pub fn build_sym_ports_from_profile(base: u16, step: i32) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let b = base as i64;
     let _ = step;
-    // Sequential NAT mapping allocator assigns global +1 ports when opening new flows;
-    // the peer's upcoming public mappings cluster in [base+1 .. base+~130].
-    for k in 1..=130 {
+    push_sym_port(&mut out, b);
+    for k in 1..=150 {
         push_sym_port(&mut out, b + k);
     }
-    for d in 1..=8 {
+    for d in 1..=10 {
         push_sym_port(&mut out, b - d);
     }
-    for k in (131..=240).step_by(2) {
-        if out.len() >= 150 {
-            break;
-        }
-        push_sym_port(&mut out, b + k);
-    }
-    out.truncate(150);
+    out.truncate(160);
     out
+}
+
+static SYM_UPGRADE_TRIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+static SYM_DIRECT_ONLY_SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::OnceLock::new();
+
+pub fn try_mark_sym_upgrade(id: &str) -> bool {
+    let m = SYM_UPGRADE_TRIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut set) = m.lock() {
+        return set.insert(id.to_owned());
+    }
+    false
+}
+
+pub fn mark_session_direct_only(session_id: u64) {
+    let m = SYM_DIRECT_ONLY_SESSIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut set) = m.lock() {
+        set.insert(session_id);
+    }
+}
+
+pub fn take_session_direct_only(session_id: u64) -> bool {
+    let m = SYM_DIRECT_ONLY_SESSIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut set) = m.lock() {
+        return set.remove(&session_id);
+    }
+    false
 }
 
 pub fn encode_sym_nat_signal(base_port: u16, step: i32) -> i32 {

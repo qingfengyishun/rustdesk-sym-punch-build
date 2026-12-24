@@ -202,15 +202,28 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
-            &self.handler.get_id(),
-            key,
-            token,
-            conn_type,
-            self.handler.clone(),
-        )
-        .await
-        {
+        let session_id = self.handler.lc.read().unwrap().session_id;
+        let sym_direct_upgrade = crate::common::take_session_direct_only(session_id);
+        let start_res = if sym_direct_upgrade {
+            Client::start_sym_direct_first(
+                &self.handler.get_id(),
+                key,
+                token,
+                conn_type,
+                self.handler.clone(),
+            )
+            .await
+        } else {
+            Client::start(
+                &self.handler.get_id(),
+                key,
+                token,
+                conn_type,
+                self.handler.clone(),
+            )
+            .await
+        };
+        match start_res {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 self.handler
                     .connection_round_state
@@ -256,6 +269,28 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 self.handler.update_direct(Some(direct));
+                if !direct
+                    && !sym_direct_upgrade
+                    && !self.handler.lc.read().unwrap().force_relay
+                    && conn_type == ConnType::default()
+                    && crate::common::try_mark_sym_upgrade(&self.handler.get_id())
+                {
+                    log::info!(
+                        "relay connected first; scheduling one-shot UDP direct upgrade"
+                    );
+                    let handler = self.handler.clone();
+                    tokio::spawn(async move {
+                        hbb_common::sleep(2.5).await;
+                        crate::common::mark_session_direct_only(session_id);
+                        handler.msgbox(
+                            "restarting-show",
+                            "Connecting...",
+                            "Switching to UDP direct connection...",
+                            "",
+                        );
+                        handler.reconnect(false);
+                    });
+                }
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));

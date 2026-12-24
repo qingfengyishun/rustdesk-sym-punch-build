@@ -390,7 +390,7 @@ impl Client {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        match Self::_start(peer, key, token, conn_type, interface.clone(), false).await {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -416,12 +416,51 @@ impl Client {
     }
 
     /// Start a new connection.
+    pub async fn start_sym_direct_first(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+    ) -> ResultType<(
+        (
+            Stream,
+            bool,
+            Option<Vec<u8>>,
+            Option<KcpStream>,
+            &'static str,
+        ),
+        (i32, String),
+    )> {
+        interface.update_direct(None);
+        interface.update_received(false);
+        let attempt = hbb_common::tokio::time::timeout(
+            Duration::from_secs(12),
+            Self::_start(peer, key, token, conn_type, interface.clone(), true),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(x)) if x.0 .1 => {
+                log::info!("sym UDP direct upgrade succeeded, now on direct UDP connection");
+                Ok((x.0, x.1))
+            }
+            _ => {
+                log::info!("sym UDP direct upgrade not established, falling back to normal connection (relay)");
+                match Self::_start(peer, key, token, conn_type, interface, false).await {
+                    Ok(x) => Ok((x.0, x.1)),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
     async fn _start(
         peer: &str,
         key: &str,
         token: &str,
         conn_type: ConnType,
         interface: impl Interface,
+        direct_only: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -553,7 +592,11 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            direct_only,
         );
+        if direct_only {
+            return fut.await;
+        }
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
@@ -581,6 +624,7 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            false,
         )
         .boxed();
         if has_webrtc_offerer {
@@ -807,6 +851,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        direct_only: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -1105,6 +1150,10 @@ impl Client {
                         }
                     }
                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        if direct_only {
+                            log::info!("sym direct-only mode: ignoring relay response from peer");
+                            continue;
+                        }
                         log::info!(
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
@@ -1442,7 +1491,8 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
-                sym_udp_plan,
+                                sym_udp_plan,
+                direct_only,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1473,6 +1523,7 @@ impl Client {
         allow_tcp_punch: bool,
         punch_type: &str,
         sym_udp_plan: Option<(std::net::IpAddr, Vec<SocketAddr>)>,
+        direct_only: bool,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1635,6 +1686,9 @@ impl Client {
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
+        if direct_only && conn.is_err() {
+            bail!("sym direct-only mode: direct punch failed, skip relay");
+        }
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
