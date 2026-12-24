@@ -78,7 +78,6 @@ env:
 
 jobs:
   generate-bridge:
-    needs: [validate-update-metadata-keys]
     uses: ./.github/workflows/bridge.yml
     with:
       use-cache: true
@@ -114,7 +113,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
-          submodules: recursive
+          submodules: false
 
       - name: Import the codesign cert
         if: env.MACOS_P12_BASE64 != null
@@ -469,7 +468,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
-          submodules: recursive
+          submodules: false
 
       - name: Check JNI natives are in ffi.FFI
         # Custom clients rename com.carriez.flutter_hbb; only ffi.FFI keeps its name.
