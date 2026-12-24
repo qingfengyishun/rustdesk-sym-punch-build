@@ -2954,38 +2954,22 @@ fn push_sym_port(v: &mut Vec<u32>, p: i64) {
 pub fn build_sym_ports_from_profile(base: u16, step: i32) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let b = base as i64;
-    push_sym_port(&mut out, b);
-    if step == 0 {
-        for d in 1..=24 {
-            push_sym_port(&mut out, b + d);
-        }
-        for d in 1..=8 {
-            push_sym_port(&mut out, b - d);
-        }
-        for k in (25..=140).step_by(2) {
-            push_sym_port(&mut out, b + k);
-            if out.len() >= 80 {
-                break;
-            }
-        }
-    } else {
-        let step_abs = (step.abs() as i64).clamp(1, 32);
-        let dir: i64 = if step > 0 { 1 } else { -1 };
-        for k in 1..=40 {
-            push_sym_port(&mut out, b + k * dir * step_abs);
-            if k <= 8 {
-                push_sym_port(&mut out, b + k);
-            }
-        }
-        for k in 1..=16 {
-            push_sym_port(&mut out, b - k * dir * step_abs);
-        }
-        for d in 1..=12 {
-            push_sym_port(&mut out, b - d);
-            push_sym_port(&mut out, b + d);
-        }
+    let _ = step;
+    // Sequential NAT mapping allocator assigns global +1 ports when opening new flows;
+    // the peer's upcoming public mappings cluster in [base+1 .. base+~130].
+    for k in 1..=130 {
+        push_sym_port(&mut out, b + k);
     }
-    out.truncate(96);
+    for d in 1..=8 {
+        push_sym_port(&mut out, b - d);
+    }
+    for k in (131..=240).step_by(2) {
+        if out.len() >= 150 {
+            break;
+        }
+        push_sym_port(&mut out, b + k);
+    }
+    out.truncate(150);
     out
 }
 
@@ -3212,7 +3196,13 @@ pub async fn sym_punch_udp(
     while socket.try_recv(&mut data).is_ok() {}
 
     let fut = async {
-        let mut retry_interval = Duration::from_millis(40);
+        for _ in 0..2 {
+            for t in targets.iter() {
+                let _ = socket.send_to(&probe, t).await;
+                hbb_common::sleep(0.002).await;
+            }
+        }
+        let mut retry_interval = Duration::from_millis(30);
         let mut last_send = Instant::now() - Duration::from_millis(200);
         let mut rr_idx: usize = 0;
         let mut known_peer: Option<SocketAddr> = None;
@@ -3266,7 +3256,7 @@ pub async fn sym_punch_udp(
                         }
                         last_send = Instant::now();
                         retry_interval = Duration::from_millis(
-                            (retry_interval.as_millis() as u64 * 5 / 4).clamp(40, 160),
+                            (retry_interval.as_millis() as u64 * 5 / 4).clamp(30, 120),
                         );
                     }
                 }

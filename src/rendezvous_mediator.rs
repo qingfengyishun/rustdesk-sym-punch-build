@@ -1332,13 +1332,23 @@ impl RendezvousMediator {
                 msg_punch.relay_server =
                     crate::common::format_sym_relay_tag(&msg_punch.relay_server, &my_cands);
             }
-            // Stock hbbs only answers PunchHoleSent arriving over TCP; UDP PunchHoleSent is ignored.
+            // Stock hbbs TCP sink path reads raw length-prefixed protobuf frames (same as PunchHoleRequest).
             let mut msg_out = Message::new();
             msg_out.set_punch_hole_sent(msg_punch);
-            let mut tcp = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-            crate::secure_tcp_required(&mut tcp, &crate::get_key(true).await).await?;
-            tcp.send(&msg_out).await?;
+            let mut tcp = match connect_tcp(&*self.host, CONNECT_TIMEOUT).await {
+                Ok(t) => t,
+                Err(e) => {
+                    log::info!("sym punch_hole_sent tcp connect failed: {}", e);
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = tcp.send(&msg_out).await {
+                log::info!("sym punch_hole_sent tcp send failed: {}", e);
+                return Err(e.into());
+            }
+            hbb_common::sleep(0.1).await;
             drop(tcp);
+            log::info!("sym punch_hole_sent sent over raw TCP to hbbs ok");
         } else {
             let mut msg_out = Message::new();
             msg_out.set_punch_hole_sent(msg_punch);
