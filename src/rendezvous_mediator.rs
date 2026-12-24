@@ -1106,6 +1106,14 @@ impl RendezvousMediator {
     }
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
+        log::info!(
+            "handle_punch_hole: nat_type={}, upnp_port={}, udp_port={}, force_relay={}, my_nat_type={}",
+            ph.nat_type.value(),
+            ph.upnp_port,
+            ph.udp_port,
+            ph.force_relay,
+            Config::get_nat_type()
+        );
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
         let last = *LAST_MSG.lock().await;
         *LAST_MSG.lock().await = (peer_addr, Instant::now());
@@ -1154,13 +1162,20 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
-        let sym_peer_info = crate::common::decode_sym_nat_signal(ph.nat_type.value());
+        let sym_peer_info = crate::common::decode_sym_nat_signal(ph.nat_type.value())
+            .or_else(|| crate::common::decode_sym_nat_signal(ph.upnp_port));
         let sym_udp_punch = sym_peer_info.is_some() && !relay;
-        let relay_v4 = (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
-            || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0))
+        let relay_v4 = (relay
+            || (!sym_udp_punch
+                && ph.udp_port <= 0
+                && (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+                    || Config::get_nat_type() == NatType::SYMMETRIC as i32
+                    || config::is_disable_tcp_listen())))
             && !sym_udp_punch;
+        log::info!(
+            "handle_punch_hole decision: sym_peer_info={:?}, sym_udp_punch={}, relay_v4={}, relay={}",
+            sym_peer_info, sym_udp_punch, relay_v4, relay
+        );
         let punch_udp = (!relay_v4 && ph.udp_port > 0) || sym_udp_punch;
         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;

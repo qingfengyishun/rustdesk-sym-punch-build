@@ -2939,7 +2939,7 @@ fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     packet[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
-pub const SYM_UDP_PUNCH_TIMEOUT_MS: u64 = 8_000;
+pub const SYM_UDP_PUNCH_TIMEOUT_MS: u64 = 12_000;
 pub const SYM_NAT_SIG_BASE: i32 = 100_000_000;
 
 fn push_sym_port(v: &mut Vec<u32>, p: i64) {
@@ -2953,11 +2953,13 @@ pub fn build_sym_ports_from_profile(base: u16, step: i32) -> Vec<u32> {
     let b = base as i64;
     push_sym_port(&mut out, b);
     if step == 0 {
-        for d in 1..=12 {
+        for d in 1..=24 {
             push_sym_port(&mut out, b + d);
+        }
+        for d in 1..=8 {
             push_sym_port(&mut out, b - d);
         }
-        for k in 14..=60 {
+        for k in (25..=140).step_by(2) {
             push_sym_port(&mut out, b + k);
             if out.len() >= 80 {
                 break;
@@ -2966,13 +2968,21 @@ pub fn build_sym_ports_from_profile(base: u16, step: i32) -> Vec<u32> {
     } else {
         let step_abs = (step.abs() as i64).clamp(1, 32);
         let dir: i64 = if step > 0 { 1 } else { -1 };
-        for k in 1..=60 {
+        for k in 1..=40 {
             push_sym_port(&mut out, b + k * dir * step_abs);
+            if k <= 8 {
+                push_sym_port(&mut out, b + k);
+            }
         }
-        for d in 1..=8 {
-            push_sym_port(&mut out, b - d * dir);
+        for k in 1..=16 {
+            push_sym_port(&mut out, b - k * dir * step_abs);
+        }
+        for d in 1..=12 {
+            push_sym_port(&mut out, b - d);
+            push_sym_port(&mut out, b + d);
         }
     }
+    out.truncate(96);
     out
 }
 
@@ -3140,49 +3150,24 @@ pub async fn measure_sym_udp_profile(
     hbbs_addr: SocketAddr,
 ) -> Option<(u16, i32, Vec<u32>)> {
     let mut obs: Vec<u16> = Vec::new();
-    if let Some(p) = probe_hbbs_nat_port(socket, hbbs_addr, 350).await {
+    if let Some(p) = probe_hbbs_nat_port(socket, hbbs_addr, 700).await {
+        obs.push(p);
+        hbb_common::sleep(0.12).await;
+        if let Some(p2) = probe_hbbs_nat_port(socket, hbbs_addr, 600).await {
+            obs.push(p2);
+        }
+    } else if let Some(p) = probe_hbbs_nat_port(socket, hbbs_addr, 900).await {
         obs.push(p);
     }
-    let stun_names = [
-        "stun.miwifi.com:3478",
-        "stun.qq.com:3478",
-        "stun.l.google.com:19302",
-    ];
-    for name in stun_names {
-        if obs.len() >= 3 {
-            break;
-        }
-        if let Ok(addrs) = tokio::time::timeout(
-            Duration::from_millis(300),
-            hbb_common::tokio::net::lookup_host(name),
-        )
-        .await
-        {
-            if let Ok(mut it) = addrs {
-                if let Some(stun_addr) = it.next() {
-                    if let Some(p) = probe_stun_port(socket, stun_addr, 300).await {
-                        obs.push(p);
-                    }
-                }
-            }
-        }
-    }
     if obs.is_empty() {
-        log::info!("sym udp profile: no NAT port observations");
+        log::info!("sym udp profile: no NAT port observations from {}", hbbs_addr);
         return None;
     }
     let last_port = *obs.last()?;
     let mut step: i32 = 0;
     if obs.len() >= 2 {
         let d_last = obs[obs.len() - 1] as i32 - obs[obs.len() - 2] as i32;
-        if obs.len() >= 3 {
-            let d_prev = obs[obs.len() - 2] as i32 - obs[obs.len() - 3] as i32;
-            if d_last == d_prev && d_last.abs() <= 32 {
-                step = d_last;
-            } else if d_last.abs() <= 8 {
-                step = d_last;
-            }
-        } else if d_last.abs() <= 16 {
+        if d_last.abs() <= 32 {
             step = d_last;
         }
     }
@@ -3247,8 +3232,12 @@ pub async fn sym_punch_udp(
                             for _ in 0..3 {
                                 let _ = socket.send_to(&ack, src).await;
                             }
+                            let already_known = known_peer == Some(src);
                             known_peer = Some(src);
                             let _ = socket.send_to(&probe, src).await;
+                            if !listen && already_known {
+                                return Ok((src, None));
+                            }
                             continue;
                         }
                         if listen {

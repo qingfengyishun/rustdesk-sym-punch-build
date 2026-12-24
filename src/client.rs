@@ -980,6 +980,7 @@ impl Client {
             udp_port: udp_nat_port as _,
             force_relay: interface.is_force_relay(),
             socket_addr_v6: ipv6.1.unwrap_or_default(),
+            upnp_port: sym_signal_nat.unwrap_or(0),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
             // pure ws), telling the controlled side its answer may gather every candidate
@@ -1041,6 +1042,13 @@ impl Client {
                                 _ => bail!("other punch hole failure"),
                             }
                         } else {
+            log::info!(
+                "punch response recv: nat_type={}, udp_port={}, relay_server={}, failure={:?}",
+                ph.nat_type.value(),
+                ph.udp_port,
+                ph.relay_server,
+                ph.failure.enum_value()
+            );
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
@@ -1474,7 +1482,9 @@ impl Client {
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
-        if is_local || peer_nat_type == NatType::SYMMETRIC {
+        if sym_udp_plan.is_some() {
+            connect_timeout = Duration::from_millis(15_000);
+        } else if is_local || peer_nat_type == NatType::SYMMETRIC {
             connect_timeout = MIN;
         } else {
             if relay_server.is_empty() {
