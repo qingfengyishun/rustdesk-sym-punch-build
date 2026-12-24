@@ -2954,13 +2954,18 @@ fn push_sym_port(v: &mut Vec<u32>, p: i64) {
 pub fn build_sym_ports_from_profile(base: u16, step: i32) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let b = base as i64;
-    let _ = step;
     push_sym_port(&mut out, b);
-    for k in 1..=150 {
-        push_sym_port(&mut out, b + k);
+    if step != 0 {
+        for k in 1..=120 {
+            push_sym_port(&mut out, b + k * step as i64);
+        }
     }
-    for d in 1..=10 {
+    for d in 1..=30 {
+        push_sym_port(&mut out, b + d);
         push_sym_port(&mut out, b - d);
+    }
+    for d in 31..=140 {
+        push_sym_port(&mut out, b + d);
     }
     out.truncate(160);
     out
@@ -3018,7 +3023,7 @@ pub fn format_sym_relay_tag(relay: &str, cands: &[u32]) -> String {
     }
     let csv = cands
         .iter()
-        .take(80)
+        .take(160)
         .map(|p| p.to_string())
         .collect::<Vec<_>>()
         .join(",");
@@ -3032,7 +3037,7 @@ pub fn parse_sym_relay_tag(s: &str) -> (String, Option<Vec<u32>>) {
             .split(',')
             .filter_map(|x| x.trim().parse::<u32>().ok())
             .filter(|p| (1024..=65535).contains(p))
-            .take(100)
+            .take(160)
             .collect();
         if !ports.is_empty() {
             return (clean, Some(ports));
@@ -3159,37 +3164,52 @@ pub async fn measure_sym_udp_profile(
     socket: &Arc<UdpSocket>,
     hbbs_addr: SocketAddr,
 ) -> Option<(u16, i32, Vec<u32>)> {
-    let mut obs: Vec<u16> = Vec::new();
-    if let Some(p) = probe_hbbs_nat_port(socket, hbbs_addr, 700).await {
-        obs.push(p);
-        hbb_common::sleep(0.12).await;
-        if let Some(p2) = probe_hbbs_nat_port(socket, hbbs_addr, 600).await {
-            obs.push(p2);
+    let mut stun_addrs: Vec<SocketAddr> = Vec::new();
+    if let Ok(it) = hbb_common::tokio::net::lookup_host("stun.miwifi.com:3478").await {
+        for a in it {
+            if a.is_ipv4() && !stun_addrs.contains(&a) {
+                stun_addrs.push(a);
+            }
         }
-    } else if let Some(p) = probe_hbbs_nat_port(socket, hbbs_addr, 900).await {
-        obs.push(p);
     }
-    if obs.is_empty() {
-        log::info!("sym udp profile: no NAT port observations from {}", hbbs_addr);
+    if stun_addrs.is_empty() {
+        if let Ok(it) = hbb_common::tokio::net::lookup_host("stun.qq.com:3478").await {
+            for a in it {
+                if a.is_ipv4() && !stun_addrs.contains(&a) {
+                    stun_addrs.push(a);
+                }
+            }
+        }
+    }
+    if stun_addrs.is_empty() {
+        log::info!("sym udp profile: no STUN server resolved (fallback hbbs {})", hbbs_addr);
         return None;
     }
-    let last_port = *obs.last()?;
-    let mut step: i32 = 0;
-    if obs.len() >= 2 {
-        let d_last = obs[obs.len() - 1] as i32 - obs[obs.len() - 2] as i32;
-        if d_last.abs() <= 32 {
-            step = d_last;
+
+    let p1 = probe_stun_port(socket, stun_addrs[0], 650).await;
+    let stun2 = stun_addrs.get(1).copied().unwrap_or(stun_addrs[0]);
+    let p2 = if p1.is_some() {
+        hbb_common::sleep(0.08).await;
+        probe_stun_port(socket, stun2, 550).await
+    } else {
+        probe_stun_port(socket, stun2, 650).await
+    };
+
+    let base = p1.or(p2)?;
+    let step: i32 = match (p1, p2) {
+        (Some(a), Some(b)) if a != b && (b as i32 - a as i32).abs() <= 16 => {
+            (b as i32 - a as i32).clamp(-16, 16)
         }
-    }
-    let cands = build_sym_ports_from_profile(last_port, step);
+        _ => 0,
+    };
+    // Use the last observed port when consecutive mappings advance, else the first.
+    let base_use = if step != 0 { p2.unwrap_or(base) } else { base };
+    let cands = build_sym_ports_from_profile(base_use, step);
     log::info!(
-        "sym udp profile: obs={:?}, base={}, step={}, cands={}",
-        obs,
-        last_port,
-        step,
-        cands.len()
+        "sym udp profile(stun): p1={:?}, p2={:?}, base={}, step={}, cands={}",
+        p1, p2, base_use, step, cands.len()
     );
-    Some((last_port, step, cands))
+    Some((base_use, step, cands))
 }
 
 /// Bidirectional UDP hole punching for symmetric NAT on an unconnected socket.
@@ -3219,6 +3239,7 @@ pub async fn sym_punch_udp(
     while socket.try_recv(&mut data).is_ok() {}
 
     let fut = async {
+        let mut logged_peers: Vec<SocketAddr> = Vec::new();
         for _ in 0..2 {
             for t in targets.iter() {
                 let _ = socket.send_to(&probe, t).await;
@@ -3235,6 +3256,10 @@ pub async fn sym_punch_udp(
                     if let Ok((n, src)) = res {
                         if src.ip() != peer_ip || n == 0 {
                             continue;
+                        }
+                        if !logged_peers.contains(&src) && logged_peers.len() < 12 {
+                            logged_peers.push(src);
+                            log::info!("sym udp: received packet from {}:{} (len={})", src.ip(), src.port(), n);
                         }
                         if punch_tid(&data[..n], &PUNCH_ACK) == Some(tid) {
                             known_peer = Some(src);
