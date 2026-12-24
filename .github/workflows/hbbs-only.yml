@@ -1,0 +1,56 @@
+name: Hbbs Only Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-hbbs-linux:
+    name: build patched hbbs (linux x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout build scripts and patches
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: patches-src
+
+      - name: Checkout rustdesk-server
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk-server
+          ref: 691a45e851f68fd7144d5936990a7f7eab9278b4
+          submodules: recursive
+          path: server
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev clang cmake python3
+
+      - name: Apply symmetric UDP punch server patches
+        working-directory: server
+        run: |
+          git apply ../patches-src/patches-server/03-server-proto.patch ../patches-src/patches-server/04-hbbs-src.patch
+          python3 ../patches-src/patches-server/fix_server_lock.py .
+
+      - name: Build hbbs
+        working-directory: server
+        run: cargo build --release --bin hbbs
+
+      - name: Package hbbs binary
+        run: tar -czf hbbs-linux-x86_64-sym-punch.tar.gz -C server/target/release hbbs
+
+      - name: Publish hbbs package
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        with:
+          prerelease: true
+          tag_name: sym-punch-nightly
+          files: |
+            hbbs-linux-x86_64-sym-punch.tar.gz
