@@ -1,0 +1,37 @@
+diff --git a/libs/hbb_common/protos/rendezvous.proto b/libs/hbb_common/protos/rendezvous.proto
+--- a/libs/hbb_common/protos/rendezvous.proto
++++ b/libs/hbb_common/protos/rendezvous.proto
+@@ -29,6 +29,8 @@
+   int32 upnp_port = 9;
+   bytes socket_addr_v6 = 10;
+   string switch_code = 11;
++  repeated uint32 udp_candidates = 13;
++  bool sym_punch = 14;
+ }
+ 
+ message ControlPermissions {
+@@ -64,6 +66,8 @@
+   bytes socket_addr_v6 = 7;
+   ControlPermissions control_permissions = 8;
+   ControlledContext controlled_context = 9;
++  repeated uint32 udp_candidates = 11;
++  bool sym_punch = 12;
+ }
+ 
+ message TestNatRequest {
+@@ -90,6 +94,7 @@
+   string version = 5;
+   int32 upnp_port = 6;
+   bytes socket_addr_v6 = 7;
++  repeated uint32 udp_candidates = 9;
+ }
+ 
+ message RegisterPk {
+@@ -135,6 +140,7 @@
+   bool is_udp = 9;
+   int32 upnp_port = 10;
+   bytes socket_addr_v6 = 11;
++  repeated uint32 udp_candidates = 13;
+ }
+ 
+ message ConfigUpdate {

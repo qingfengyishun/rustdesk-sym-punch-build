@@ -1,0 +1,115 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 9033b9f..8c2d811 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -270,6 +270,55 @@ impl RendezvousServer {
+                 }
+             });
+         };
++        // Extra UDP port (port + 3, default 21119) for symmetric-NAT mapping step probing.
++        let nat_step_port = port + 3;
++        match create_udp_listener(bind_addr, nat_step_port, rmem).await {
++            Ok(mut step_socket) => {
++                let rs_nat = rs.clone();
++                tokio::spawn(async move {
++                    loop {
++                        match step_socket.next().await {
++                            Some(Ok((bytes, from_addr))) => {
++                                if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
++                                    if let Some(rendezvous_message::Union::TestNatRequest(tar)) =
++                                        msg_in.union
++                                    {
++                                        let mut msg_out = RendezvousMessage::new();
++                                        let mut res = TestNatResponse {
++                                            port: from_addr.port() as _,
++                                            ..Default::default()
++                                        };
++                                        if rs_nat.inner.serial > tar.serial {
++                                            let mut cu = ConfigUpdate::new();
++                                            cu.serial = rs_nat.inner.serial;
++                                            cu.rendezvous_servers =
++                                                (*rs_nat.rendezvous_servers).clone();
++                                            res.cu = MessageField::from_option(Some(cu));
++                                        }
++                                        msg_out.set_test_nat_response(res);
++                                        allow_err!(step_socket.send(&msg_out, from_addr).await);
++                                    }
++                                }
++                            }
++                            _ => {
++                                tokio::time::sleep(Duration::from_millis(10)).await;
++                            }
++                        }
++                    }
++                });
++                log::info!(
++                    "Listening on udp {} for NAT step measurement",
++                    nat_step_port
++                );
++            }
++            Err(e) => {
++                log::warn!(
++                    "Failed to bind extra UDP nat-step port {}: {}",
++                    nat_step_port,
++                    e
++                );
++            }
++        }
+         let main_task = async move {
+             loop {
+                 log::info!("Start");
+@@ -529,7 +578,40 @@ impl RendezvousServer {
+                     // The supported client path sends PunchHoleRequest over TCP/WS.
+                 }
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+-                    // UDP PunchHoleSent is intentionally unsupported to avoid UDP reflection/amplification
++                    // Enabled for symmetric-NAT UDP hole punching: report the observed UDP
++                    // source address to the controller's TCP sink, carrying predicted ports.
++                    let addr_a = AddrMangle::decode(&phs.socket_addr);
++                    if addr_a.port() > 0 {
++                        let mut msg_out = RendezvousMessage::new();
++                        let mut p = PunchHoleResponse {
++                            socket_addr: AddrMangle::encode(addr).into(),
++                            pk: self.get_pk(&phs.version, phs.id.clone()).await,
++                            relay_server: phs.relay_server.clone(),
++                            udp_candidates: phs.udp_candidates.clone(),
++                            ..Default::default()
++                        };
++                        if let Ok(t) = phs.nat_type.enum_value() {
++                            p.set_nat_type(t);
++                        }
++                        p.is_udp = true;
++                        msg_out.set_punch_hole_response(p);
++                        self.send_to_tcp(msg_out, addr_a).await;
++                    }
++                }
++                Some(rendezvous_message::Union::TestNatRequest(tar)) => {
++                    let mut msg_out = RendezvousMessage::new();
++                    let mut res = TestNatResponse {
++                        port: addr.port() as _,
++                        ..Default::default()
++                    };
++                    if self.inner.serial > tar.serial {
++                        let mut cu = ConfigUpdate::new();
++                        cu.serial = self.inner.serial;
++                        cu.rendezvous_servers = (*self.rendezvous_servers).clone();
++                        res.cu = MessageField::from_option(Some(cu));
++                    }
++                    msg_out.set_test_nat_response(res);
++                    socket.send(&msg_out, addr).await?;
+                 }
+                 Some(rendezvous_message::Union::LocalAddr(la)) => {
+                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
+@@ -872,6 +954,12 @@ impl RendezvousServer {
+                     socket_addr,
+                     nat_type: ph.nat_type,
+                     relay_server,
++                    udp_port: ph.udp_port,
++                    force_relay: ph.force_relay,
++                    upnp_port: ph.upnp_port,
++                    socket_addr_v6: ph.socket_addr_v6,
++                    udp_candidates: ph.udp_candidates,
++                    sym_punch: ph.sym_punch,
+                     ..Default::default()
+                 });
+             }
