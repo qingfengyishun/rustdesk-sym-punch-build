@@ -2942,7 +2942,7 @@ fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     packet[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
-pub const SYM_UDP_PUNCH_TIMEOUT_MS: u64 = 12_000;
+pub const SYM_UDP_PUNCH_TIMEOUT_MS: u64 = 15_000;
 pub const SYM_NAT_SIG_BASE: i32 = 100_000_000;
 
 fn push_sym_port(v: &mut Vec<u32>, p: i64) {
@@ -3220,35 +3220,38 @@ pub async fn sym_punch_udp(
     listen: bool,
     timeout_ms: u64,
 ) -> ResultType<(SocketAddr, Option<hbb_common::bytes::BytesMut>)> {
-    let mut targets: Vec<SocketAddr> = Vec::new();
+    let mut priority: Vec<SocketAddr> = Vec::new();
     for a in candidates {
         if a.port() >= 1024 {
             let t = SocketAddr::new(peer_ip, a.port());
-            if !targets.contains(&t) {
-                targets.push(t);
+            if !priority.contains(&t) {
+                priority.push(t);
             }
         }
     }
-    if targets.is_empty() {
-        bail!("no valid symmetric udp candidates for {}", peer_ip);
+    // Symmetric NATs allocate a different public mapping port per destination IP, so STUN
+    // ports often miss the mapping for the peer's IP. Sweep the full port range rapidly after
+    // probing priority candidates so both peers meet without guessing the hash slot.
+    let mut scan_ports: Vec<u16> = Vec::with_capacity(64512);
+    for p in 1024u32..=65535u32 {
+        scan_ports.push(p as u16);
     }
+    let n_scan = scan_ports.len();
+
     let tid: u64 = ((hbb_common::time_based_rand() as u64) << 32)
         | (hbb_common::time_based_rand() as u64);
     let probe = punch_packet(&PUNCH_PROBE, tid);
+    let ack = punch_packet(&PUNCH_ACK, tid);
     let mut data = vec![0u8; 65535];
     while socket.try_recv(&mut data).is_ok() {}
 
     let fut = async {
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut logged_peers: Vec<SocketAddr> = Vec::new();
-        for _ in 0..2 {
-            for t in targets.iter() {
-                let _ = socket.send_to(&probe, t).await;
-                hbb_common::sleep(0.002).await;
-            }
-        }
-        let mut retry_interval = Duration::from_millis(30);
-        let mut last_send = Instant::now() - Duration::from_millis(200);
-        let mut rr_idx: usize = 0;
+        let mut priority_rounds: usize = 0;
+        let mut scan_idx: usize = 0;
+        let mut sweep_count: u32 = 0;
         let mut known_peer: Option<SocketAddr> = None;
         loop {
             tokio::select! {
@@ -3263,21 +3266,16 @@ pub async fn sym_punch_udp(
                         }
                         if punch_tid(&data[..n], &PUNCH_ACK) == Some(tid) {
                             known_peer = Some(src);
-                            if !listen {
-                                return Ok((src, None));
-                            }
-                            continue;
+                            return Ok((src, None));
                         }
                         if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
-                            let ack = punch_packet(&PUNCH_ACK, peer_tid);
-                            for _ in 0..3 {
-                                let _ = socket.send_to(&ack, src).await;
+                            let pack = punch_packet(&PUNCH_ACK, peer_tid);
+                            for _ in 0..6 {
+                                let _ = socket.send_to(&pack, src).await;
                             }
-                            let already_known = known_peer == Some(src);
                             known_peer = Some(src);
-                            let _ = socket.send_to(&probe, src).await;
-                            if !listen && already_known {
-                                return Ok((src, None));
+                            for _ in 0..3 {
+                                let _ = socket.send_to(&probe, src).await;
                             }
                             continue;
                         }
@@ -3289,23 +3287,41 @@ pub async fn sym_punch_udp(
                         }
                     }
                 }
-                _ = hbb_common::sleep(retry_interval.as_secs_f32()) => {
-                    if last_send.elapsed() >= retry_interval {
-                        let batch = 12usize.min(targets.len());
-                        for _ in 0..batch {
-                            let target = targets[rr_idx % targets.len()];
-                            rr_idx = rr_idx.wrapping_add(1);
+                _ = ticker.tick() => {
+                    if priority_rounds < 4 && !priority.is_empty() {
+                        let plen = priority.len();
+                        let batch = plen.min(80);
+                        for i in 0..batch {
+                            let target = priority[(priority_rounds * 80 + i) % plen];
                             let _ = socket.send_to(&probe, target).await;
                         }
+                        if priority_rounds >= (plen / 80 + 1) * 4 / 4 && priority_rounds >= 3 {
+                            priority_rounds = 4;
+                        } else if (priority_rounds + 1) * 80 >= plen * 4 {
+                            priority_rounds = 4;
+                        } else {
+                            priority_rounds += 1;
+                        }
+                    } else {
+                        let batch = 240usize;
+                        for _ in 0..batch {
+                            let p = scan_ports[scan_idx];
+                            scan_idx += 1;
+                            if scan_idx >= n_scan {
+                                scan_idx = 0;
+                                sweep_count += 1;
+                                log::info!("sym udp: full port sweep #{} done, still listening", sweep_count);
+                            }
+                            let _ = socket.send_to(&probe, SocketAddr::new(peer_ip, p)).await;
+                        }
                         if let Some(kp) = known_peer {
-                            for _ in 0..3 {
+                            for _ in 0..16 {
                                 let _ = socket.send_to(&probe, kp).await;
                             }
+                            for _ in 0..4 {
+                                let _ = socket.send_to(&ack, kp).await;
+                            }
                         }
-                        last_send = Instant::now();
-                        retry_interval = Duration::from_millis(
-                            (retry_interval.as_millis() as u64 * 5 / 4).clamp(30, 120),
-                        );
                     }
                 }
             }
