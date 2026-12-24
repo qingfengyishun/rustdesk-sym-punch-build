@@ -919,14 +919,18 @@ impl Client {
         // Stop UDP NAT test task if still running
         stop_udp_tx.map(|tx| tx.send(()));
         let mut sym_signal_nat: Option<i32> = None;
+        let mut sym_base_port: Option<i32> = None;
         if !interface.is_force_relay() {
             if let Some(s) = udp.0.as_ref() {
-                if let Ok(mut it) = hbb_common::tokio::net::lookup_host(&*rendezvous_server).await {
-                    if let Some(srv_addr) = it.next() {
-                        hbb_common::sleep(0.03).await;
+                if let Ok(it) = hbb_common::tokio::net::lookup_host(&*rendezvous_server).await {
+                    let addrs: Vec<std::net::SocketAddr> = it.collect();
+                    let srv_opt = addrs.iter().find(|a| a.is_ipv4()).copied().or_else(|| addrs.first().copied());
+                    if let Some(srv_addr) = srv_opt {
+                        hbb_common::sleep(0.05).await;
                         if let Some((base_port, step, _)) =
                             crate::common::measure_sym_udp_profile(s, srv_addr).await
                         {
+                            sym_base_port = Some(base_port as i32);
                             sym_signal_nat =
                                 Some(crate::common::encode_sym_nat_signal(base_port, step));
                         }
@@ -934,6 +938,7 @@ impl Client {
                 }
             }
         }
+        log::info!("sym udp punch enabled: {}, sym_base_port: {:?}", crate::get_udp_punch_enabled(), sym_base_port);
         let mut msg_out = RendezvousMessage::new();
         let mut ipv6 = ipv6
             .take()
@@ -977,7 +982,7 @@ impl Client {
             licence_key: key.to_owned(),
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
-            udp_port: udp_nat_port as _,
+            udp_port: if udp_nat_port > 0 { udp_nat_port as _ } else { sym_base_port.unwrap_or(0) as _ },
             force_relay: interface.is_force_relay(),
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             upnp_port: sym_signal_nat.unwrap_or(0),

@@ -1164,14 +1164,10 @@ impl RendezvousMediator {
         // or it could be the last and leave the punch the peer counts on with none.
         let sym_peer_info = crate::common::decode_sym_nat_signal(ph.nat_type.value())
             .or_else(|| crate::common::decode_sym_nat_signal(ph.upnp_port));
-        let sym_udp_punch = sym_peer_info.is_some() && !relay;
-        let relay_v4 = (relay
-            || (!sym_udp_punch
-                && ph.udp_port <= 0
-                && (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-                    || Config::get_nat_type() == NatType::SYMMETRIC as i32
-                    || config::is_disable_tcp_listen())))
-            && !sym_udp_punch;
+        let sym_udp_punch =
+            (sym_peer_info.is_some() || ph.udp_port <= 0 || Config::get_nat_type() == NatType::SYMMETRIC as i32)
+                && !relay;
+        let relay_v4 = relay && !sym_udp_punch;
         log::info!(
             "handle_punch_hole decision: sym_peer_info={:?}, sym_udp_punch={}, relay_v4={}, relay={}",
             sym_peer_info, sym_udp_punch, relay_v4, relay
@@ -1228,17 +1224,36 @@ impl RendezvousMediator {
             ..Default::default()
         };
         if ph.udp_port > 0 || sym_udp_punch {
-            let sym_targets: Option<Vec<SocketAddr>> = if let Some((bp, step)) = sym_peer_info {
+            let sym_targets: Option<Vec<SocketAddr>> = if sym_udp_punch {
                 let ip = peer_addr.ip();
-                let mut ports = crate::common::build_sym_ports_from_profile(bp, step);
-                if ph.udp_port >= 1024 && ph.udp_port <= 65535 && !ports.contains(&(ph.udp_port as u32)) {
-                    ports.push(ph.udp_port as u32);
+                let mut ports: Vec<u32> = if let Some((bp, step)) = sym_peer_info {
+                    crate::common::build_sym_ports_from_profile(bp, step)
+                } else {
+                    Vec::new()
+                };
+                let ref_p: u32 = if ph.udp_port >= 1024 && ph.udp_port <= 65535 {
+                    ph.udp_port as u32
+                } else if peer_addr.port() >= 1024 {
+                    peer_addr.port() as u32
+                } else {
+                    0
+                };
+                if ref_p > 0 && !ports.contains(&ref_p) {
+                    ports.push(ref_p);
+                }
+                for d in 1..=40u32 {
+                    if ref_p + d <= 65535 && !ports.contains(&(ref_p + d)) {
+                        ports.push(ref_p + d);
+                    }
+                    if ref_p > 1024 + d && !ports.contains(&(ref_p - d)) {
+                        ports.push(ref_p - d);
+                    }
                 }
                 let mut v: Vec<SocketAddr> = ports
                     .into_iter()
                     .map(|p| SocketAddr::new(ip, p as u16))
                     .collect();
-                if peer_addr.port() >= 1024 && !v.contains(&peer_addr) {
+                if !v.contains(&peer_addr) {
                     v.push(peer_addr);
                 }
                 Some(v)
