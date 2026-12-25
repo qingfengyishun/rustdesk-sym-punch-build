@@ -496,11 +496,24 @@ impl Client {
         }
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
+        let mut tun_proxy_detected = false;
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if crate::get_udp_punch_enabled()
+            && !crate::is_udp_disabled()
+            && !Config::is_proxy()
+            && !use_ws()
+            && !interface.is_force_relay()
+        {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
+                if crate::is_tun_proxy_addr(addr) {
+                    log::info!(
+                        "TUN/Fake-IP proxy detected ({}), skipping TCP-only fallback leg",
+                        addr
+                    );
+                    tun_proxy_detected = true;
+                }
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
                 let socket_cloned = socket.clone();
@@ -558,6 +571,7 @@ impl Client {
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
         if interface.is_force_relay()
+            || tun_proxy_detected
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
@@ -640,6 +654,23 @@ impl Client {
     /// milliseconds. Unparseable, zero or negative all mean "unset", so clearing the field
     /// restores the default instead of collapsing the delay and handing every race to the
     /// relay.
+    /// Hedged relay: how long direct attempts run alone before a relay
+    /// request starts in parallel (KuKu-style concurrent route racing, adapted
+    /// to prefer-P2P). The old flow waited out the whole direct timeout —
+    /// 5s for a symmetric peer with port prediction — and only then began the
+    /// relay handshake serially, so a doomed punch cost the full window plus
+    /// relay setup. With hedging, the relay is usually ready the moment the
+    /// direct window closes; a direct result still wins if it lands within a
+    /// short grace after the relay. `relay-hedge-delay-ms` tunes it, 0
+    /// disables hedging and restores the serial flow.
+    fn relay_hedge_delay_ms() -> u64 {
+        LocalConfig::get_option(keys::OPTION_RELAY_HEDGE_DELAY_MS)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(1500)
+            .min(10_000)
+    }
+
     fn relay_fallback_delay_ms() -> u64 {
         match LocalConfig::get_option(keys::OPTION_RELAY_FALLBACK_DELAY)
             .trim()
@@ -929,7 +960,15 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let tun_proxy = crate::is_tun_proxy_addr(my_addr);
+        if tun_proxy {
+            log::info!(
+                "TUN proxy local addr {} detected, disabling TCP hole punch to prevent fake SYN-ACK",
+                my_addr
+            );
+        }
+        let allow_tcp_punch =
+            !tun_proxy && tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1031,10 +1070,12 @@ impl Client {
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
-                                if let Some(s) = s {
-                                    allow_err!(s.connect(peer_addr).await);
-                                    udp.0 = Some(s);
-                                }
+                                // Keep the IPv4 UDP socket unconnected here:
+                                // `udp_nat_connect_predicted` performs
+                                // unconnected probing/spraying and locks +
+                                // `connect()`s to the peer's actual NAT port
+                                // once a valid probe/ACK arrives.
+                                udp.0 = s;
                             }
                             let s = ipv6.0.take();
                             if !ph.socket_addr_v6.is_empty() && s.is_some() {
@@ -1433,6 +1474,12 @@ impl Client {
         const MIN: u64 = 1000;
         if is_local || peer_nat_type == NatType::SYMMETRIC {
             connect_timeout = MIN;
+            // Port-prediction PoC: spraying the predicted port range needs a
+            // longer window than the 1s a symmetric peer normally gets before
+            // the relay fallback.
+            if !is_local && crate::get_port_prediction_enabled() {
+                connect_timeout = connect_timeout.max(crate::get_port_prediction_timeout_ms());
+            }
         } else {
             if relay_server.is_empty() {
                 connect_timeout = CONNECT_TIMEOUT;
@@ -1449,6 +1496,10 @@ impl Client {
                         }
                     } else if my_nat_type == NatType::SYMMETRIC as i32 {
                         connect_timeout = MIN;
+                        if !is_local && crate::get_port_prediction_enabled() {
+                            connect_timeout =
+                                connect_timeout.max(crate::get_port_prediction_timeout_ms());
+                        }
                     }
                 }
                 if connect_timeout == 0 {
@@ -1460,13 +1511,16 @@ impl Client {
                 connect_timeout = MIN;
             }
         }
+        if !is_local && !relay_server.is_empty() {
+            connect_timeout = connect_timeout.min(crate::get_port_prediction_timeout_ms());
+        }
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
-        if allow_tcp_punch {
+        if allow_tcp_punch && !crate::is_tun_proxy_addr(local_addr) {
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
             direct_futures.push(
                 async move {
@@ -1477,10 +1531,16 @@ impl Client {
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            // Enable port prediction whenever either side is SYMMETRIC or not
+            // yet classified (UNKNOWN_NAT startup race), regardless of `is_local`
+            // (which can false-positive behind shared CGNAT/proxy egress).
+            let spray = crate::get_port_prediction_enabled()
+                && (peer_nat_type != NatType::ASYMMETRIC
+                    || my_nat_type != NatType::ASYMMETRIC as i32);
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
+                        udp_nat_connect_predicted(udp_socket_nat, peer, spray).await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -1521,24 +1581,99 @@ impl Client {
         // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
         // window so a direct punch can still land. Falls back to plain select_ok when only one
         // kind is present.
-        let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
-            (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
-                    webrtc_fut,
-                    direct_futures,
-                    Self::relay_fallback_delay_ms(),
-                    |r| r.3,
-                )
-                .await
+        let direct_fut = async move {
+            match (webrtc_fut, direct_futures.is_empty()) {
+                (Some(webrtc_fut), false) => {
+                    race_transports_prefer_webrtc(
+                        webrtc_fut,
+                        direct_futures,
+                        Self::relay_fallback_delay_ms(),
+                        |r| r.3,
+                    )
+                    .await
+                }
+                (Some(webrtc_fut), true) => webrtc_fut.await,
+                (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+                (None, true) => Err(anyhow!("No direct transport available")),
             }
-            (Some(webrtc_fut), true) => webrtc_fut.await,
-            (None, false) => select_ok(direct_futures).await.map(|c| c.0),
-            (None, true) => Err(anyhow!("No direct transport available")),
         };
-        let (mut conn, kcp, mut typ, mut direct) = match direct_result {
+        // Hedged relay racing: only when a relay exists, direct is allowed,
+        // and the direct window is long enough that serial fallback would be
+        // felt (symmetric peer / port-prediction window). LAN and quick
+        // asymmetric punches keep the old serial flow untouched.
+        let hedge_ms = Self::relay_hedge_delay_ms();
+        let hedge_eligible = hedge_ms > 0
+            && !relay_server.is_empty()
+            && !interface.is_force_relay()
+            && !is_local
+            && connect_timeout >= 3000;
+        let mut hedged_relay: Option<Stream> = None;
+        let direct_result = if hedge_eligible {
+            tokio::pin!(direct_fut);
+            tokio::select! {
+                res = &mut direct_fut => res,
+                _ = tokio::time::sleep(Duration::from_millis(hedge_ms)) => {
+                    log::info!(
+                        "relay hedge: direct still pending after {}ms, requesting relay in parallel",
+                        hedge_ms
+                    );
+                    let switch_code = interface.get_switch_code();
+                    let relay_fut = Self::request_relay(
+                        peer_id,
+                        relay_server.to_owned(),
+                        rendezvous_server,
+                        !signed_id_pk.is_empty(),
+                        key,
+                        token,
+                        conn_type,
+                        &switch_code,
+                    );
+                    tokio::pin!(relay_fut);
+                    tokio::select! {
+                        res = &mut direct_fut => res,
+                        relay_res = &mut relay_fut => {
+                            match relay_res {
+                                Ok(relay_conn) => {
+                                    // Relay is ready first; give a direct punch
+                                    // a short grace to still win, then commit.
+                                    match tokio::time::timeout(
+                                        Duration::from_millis(800),
+                                        &mut direct_fut,
+                                    )
+                                    .await
+                                    {
+                                        Ok(res @ Ok(_)) => {
+                                            log::info!("relay hedge: direct won within grace, dropping hedged relay");
+                                            res
+                                        }
+                                        _ => {
+                                            log::info!("relay hedge: committing hedged relay");
+                                            hedged_relay = Some(relay_conn);
+                                            Err(anyhow!("direct superseded by hedged relay"))
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::info!("relay hedge: hedged relay failed ({e}), waiting for direct");
+                                    direct_fut.await
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            direct_fut.await
+        };
+        let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
+        if let Some(relay_conn) = hedged_relay.take() {
+            conn = Ok(relay_conn);
+            typ = "Relay";
+            direct = false;
+        }
         if let Some(stop) = webrtc_bridge_stop {
             let _ = stop.send(());
         }
@@ -1580,15 +1715,32 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+        let res = if direct && !relay_server.is_empty() {
+            match timeout(
+                5000,
+                Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow!("{typ} direct secure handshake timed out")),
+            }
+        } else {
+            Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await
+        };
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
-                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
-                // coordinated relay instead of failing the whole attempt. The guard is dropped
-                // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
+            Err(e) if direct && !relay_server.is_empty() => {
+                // Any direct transport (TCP/UDP/IPv6/WebRTC) that fails or stalls
+                // during identity/key handshake (e.g. a TUN proxy faking SYN-ACK
+                // then resetting after 5s) falls back to a freshly coordinated relay.
+                log::warn!(
+                    "{} direct secure handshake failed ({}), falling back to relay",
+                    typ,
+                    e
+                );
                 drop(webrtc_guard.take());
+                kcp = None;
                 match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
@@ -1620,7 +1772,8 @@ impl Client {
                     Err(relay_e) => {
                         interface.update_direct(Some(direct));
                         bail!(
-                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                            "{} direct secure failed ({}); relay fallback also failed: {}",
+                            typ,
                             e,
                             relay_e
                         );
@@ -5570,6 +5723,41 @@ async fn test_udp_uat(
         final_port > 0
     );
     Ok(())
+}
+
+#[inline]
+async fn udp_nat_connect_predicted(
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    spray: bool,
+) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    // Use the exact same short punch window as the controlled side (3s normal,
+    // up to 5s when spraying) so we never hang for the 18s CONNECT_TIMEOUT
+    // before falling back to relay.
+    let punch_ms = if spray {
+        crate::get_port_prediction_timeout_ms()
+    } else {
+        3000
+    };
+    let (winning_socket, _) = crate::punch_udp_predicted(
+        socket,
+        peer_addr,
+        false,
+        spray,
+        Duration::from_millis(punch_ms),
+    )
+    .await
+    .map_err(|err| {
+        log::debug!("{err}");
+        anyhow!(err)
+    })?;
+    let res = KcpStream::connect(winning_socket, Duration::from_millis(3000))
+        .await
+        .map_err(|err| {
+            log::debug!("{err}");
+            anyhow!(err)
+        })?;
+    Ok((res.1, Some(res.0), "UDP"))
 }
 
 #[inline]

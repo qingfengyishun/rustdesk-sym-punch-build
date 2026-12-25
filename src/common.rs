@@ -793,8 +793,138 @@ async fn test_nat_type_() -> ResultType<bool> {
         };
         Config::set_nat_type(t as _);
         log::info!("Tested nat type: {:?} in {:?}", t, start.elapsed());
+        if t == NatType::SYMMETRIC && get_port_prediction_enabled() {
+            sample_nat_port_step(&msg_out, &[port1, port2]).await;
+        }
+        if get_port_prediction_enabled() {
+            sample_udp_nat_port_step(&server1).await;
+        }
     }
     Ok(ok)
+}
+
+// Port-prediction PoC: two samples can say "symmetric" but not whether the
+// allocator is predictable. Take up to two extra samples, each from a fresh
+// local endpoint so it forces a new mapping; a constant positive delta
+// between consecutive mappings means the ports a punch gets next are
+// guessable, so record that step for the punch code. Any failure leaves the
+// step at 0 (unpredictable) and is not an error.
+async fn sample_nat_port_step(msg_out: &RendezvousMessage, first_ports: &[i32]) {
+    let server1 = Config::get_rendezvous_server();
+    let server2 = crate::increase_port(&server1, -1);
+    let mut ports: Vec<i32> = first_ports.to_vec();
+    for i in 0..2 {
+        let server = if i == 0 { &*server2 } else { &*server1 };
+        let Ok(mut socket) = socket_client::connect_tcp_local(server, None, CONNECT_TIMEOUT).await
+        else {
+            break;
+        };
+        if socket.send(msg_out).await.is_err() {
+            break;
+        }
+        match get_next_nonkeyexchange_msg(&mut socket, None).await {
+            Some(msg_in) => {
+                if let Some(rendezvous_message::Union::TestNatResponse(tnr)) = msg_in.union {
+                    ports.push(tnr.port);
+                } else {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let mut step = 0;
+    if ports.len() >= 3 {
+        let deltas: Vec<i32> = ports.windows(2).map(|w| w[1] - w[0]).collect();
+        if deltas.iter().all(|d| *d == deltas[0]) && (1..=16).contains(&deltas[0]) {
+            step = deltas[0];
+        }
+    }
+    Config::set_option("nat-port-step".to_owned(), step.to_string());
+    log::info!(
+        "port prediction: nat port step = {} from samples {:?}",
+        step,
+        ports
+    );
+}
+
+/// Sample real UDP NAT mapping step using 3 fresh ephemeral UDP sockets toward
+/// `hbbs`, because many NATs (CGNAT, enterprise firewalls, TUN proxies) use
+/// different allocation rules for UDP vs TCP.
+async fn sample_udp_nat_port_step(server: &str) {
+    if is_udp_disabled() || Config::is_proxy() || use_ws() {
+        return;
+    }
+    let Ok(addrs) = tokio::net::lookup_host(server).await else {
+        return;
+    };
+    let Some(target) = addrs.into_iter().find(|a| a.is_ipv4()) else {
+        return;
+    };
+    if is_tun_proxy_addr(target) {
+        log::info!(
+            "port prediction: skipping UDP NAT step sampling under TUN/Fake-IP target {}",
+            target
+        );
+        return;
+    }
+
+    let mut msg_out = RendezvousMessage::new();
+    msg_out.set_test_nat_request(TestNatRequest {
+        serial: Config::get_serial(),
+        ..Default::default()
+    });
+    let Ok(req_bytes) = msg_out.write_to_bytes() else {
+        return;
+    };
+
+    let mut ports: Vec<i32> = Vec::with_capacity(3);
+    let mut buf = [0u8; 512];
+    for _ in 0..3 {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+            break;
+        };
+        if sock.send_to(&req_bytes, target).await.is_err() {
+            break;
+        }
+        match timeout(600, sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&buf[..n]) {
+                    if let Some(rendezvous_message::Union::TestNatResponse(tnr)) = msg_in.union {
+                        if tnr.port > 0 {
+                            ports.push(tnr.port);
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if ports.len() >= 3 {
+        let mut step = 0;
+        let deltas: Vec<i32> = ports.windows(2).map(|w| w[1] - w[0]).collect();
+        if deltas.iter().all(|d| *d == deltas[0]) && (1..=16).contains(&deltas[0]) {
+            step = deltas[0];
+        }
+        Config::set_option("nat-port-step".to_owned(), step.to_string());
+        if ports.windows(2).any(|w| w[1] != w[0])
+            && Config::get_nat_type() == NatType::ASYMMETRIC as i32
+        {
+            Config::set_nat_type(NatType::SYMMETRIC as _);
+            log::info!(
+                "port prediction: UDP NAT test overrode TCP ASYMMETRIC -> SYMMETRIC (samples {:?})",
+                ports
+            );
+        }
+        log::info!(
+            "port prediction: UDP nat port step = {} from samples {:?}",
+            step,
+            ports
+        );
+    }
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
@@ -1361,16 +1491,56 @@ pub fn get_webrtc_enabled() -> bool {
     )
 }
 
+// Port-prediction PoC, zero-config build: default to on. Read the raw
+// option (not `option2bool`, whose `enable-*` semantics we mirror here
+// explicitly): unset or "Y" enables, only an explicit "N" disables.
+pub fn get_port_prediction_enabled() -> bool {
+    get_local_option(keys::OPTION_ENABLE_PORT_PREDICTION) != "N"
+}
+
+pub fn get_port_prediction_timeout_ms() -> u64 {
+    get_local_option(keys::OPTION_ENABLE_PORT_PREDICTION);
+    get_local_option(keys::OPTION_PORT_PREDICTION_TIMEOUT_MS)
+        .parse::<u64>()
+        .unwrap_or(5000)
+        .clamp(2000, 5000)
+}
+
+// The NAT port allocation step measured by the extended NAT test in
+// `test_nat_type_`: >0 for a sequential allocator, 0 when unknown or
+// unpredictable. Stored as a plain config option, like `local-ip-addr`.
+pub fn get_nat_port_step() -> i32 {
+    Config::get_option("nat-port-step").parse().unwrap_or(0)
+}
+
+/// Detect common TUN / Fake-IP virtual proxy subnets (RFC 2544 `198.18.0.0/15`,
+/// used by Shadowrocket, Clash/Mihomo, Surge, sing-box, Loon, Quantumult X).
+pub fn is_tun_proxy_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] & 0xfe) == 18
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4() {
+                let o = v4.octets();
+                o[0] == 198 && (o[1] & 0xfe) == 18
+            } else {
+                false
+            }
+        }
+    }
+}
+
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
+    if key == keys::OPTION_ENABLE_UDP_PUNCH || key == keys::OPTION_ENABLE_IPV6_PUNCH {
+        // Zero-config PoC build: default UDP/IPv6 punch to on even on
+        // self-hosted servers. WebRTC is intentionally NOT forced on here
+        // because open-source hbbs does not support 1.5.x encrypted WebRTC
+        // signalling and stalls for 18s before falling back.
         if v.is_empty() {
-            if !is_public(&Config::get_rendezvous_server()) {
-                return "N".to_owned();
-            }
+            return "Y".to_owned();
         }
     }
     if key == "lang" && (v == "pt" || v == "br") {
@@ -3010,6 +3180,385 @@ pub async fn punch_udp(
                         );
                         return Ok(Some(bytes::BytesMut::from(&data[..n])));
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Build prioritized predicted destination ports around `base` for symmetric
+/// NAT hole punching (capped at 84 ports to avoid IDS port-scan triggers and
+/// excessive NAT table churn):
+/// 1. Multiples of local measured `nat_port_step` (if > 1)
+/// 2. Near positive offsets (`+1..=+16`)
+/// 3. Near negative offsets (`-1..=-4`)
+/// 4. Wider positive offsets (`+17..=+64`)
+fn build_predicted_addrs(peer_addr: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
+    let base = peer_addr.port() as i32;
+    let step = get_nat_port_step();
+    let mut offsets: Vec<i32> = Vec::with_capacity(84);
+    if step > 1 {
+        for k in 1..=16 {
+            let d = step * k;
+            if d <= 64 {
+                offsets.push(d);
+            }
+        }
+    }
+    for d in 1..=16 {
+        if !offsets.contains(&d) {
+            offsets.push(d);
+        }
+    }
+    for d in (-4..=-1).rev() {
+        if !offsets.contains(&d) {
+            offsets.push(d);
+        }
+    }
+    for d in 17..=64 {
+        if !offsets.contains(&d) {
+            offsets.push(d);
+        }
+    }
+
+    let mut addrs = Vec::with_capacity(offsets.len());
+    for delta in offsets {
+        let port = base + delta;
+        if (1..=u16::MAX as i32).contains(&port) {
+            let mut addr = peer_addr;
+            addr.set_port(port as u16);
+            addrs.push(addr);
+        }
+    }
+    addrs
+}
+
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
+/// Progressive 2-phase unconnected UDP hole-punching with symmetric-NAT port
+/// prediction, birthday-attack multi-socket escalation, and dynamic port locking.
+///
+/// - Phase 1 (0..450ms, or full `max_time` when `!spray`): runs on the single
+///   primary `socket` with zero extra socket overhead for Cone / sequential NATs.
+/// - Phase 2 (after 450ms if still unlocked and `spray` is true on IPv4):
+///   opens 32 extra ephemeral UDP sockets and sends paced probes across `peer_addr`,
+///   predicted ports, and pseudo-random ports (birthday paradox) to maximize
+///   collision odds against hard Symmetric NATs, cleanly aborting all reader
+///   tasks before calling `connect()` on whichever socket wins.
+pub async fn punch_udp_predicted(
+    socket: Arc<UdpSocket>,
+    peer_addr: std::net::SocketAddr,
+    listen: bool,
+    spray: bool,
+    max_time: Duration,
+) -> ResultType<(Arc<UdpSocket>, Option<bytes::BytesMut>)> {
+    let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
+    let probe = punch_packet(&PUNCH_PROBE, tid);
+    let mut data = [0u8; 1500];
+    while socket.try_recv_from(&mut data).is_ok() {}
+
+    let spray_addrs = if spray {
+        build_predicted_addrs(peer_addr)
+    } else {
+        Vec::new()
+    };
+    const BATCH_SIZE: usize = 24;
+    let mut spray_cursor: usize = 0;
+
+    let mut retry_interval = Duration::from_millis(20);
+    let max_interval = if spray {
+        Duration::from_millis(120)
+    } else {
+        Duration::from_millis(200)
+    };
+    let mut probes_sent = 0u32;
+    let mut probes_seen = 0u32;
+    let mut acked = false;
+    let mut recv_errors = 0u32;
+    let mut locked_peer: Option<std::net::SocketAddr> = None;
+
+    socket.send_to(&probe, peer_addr).await.ok();
+    probes_sent += 1;
+    if !spray_addrs.is_empty() {
+        let count = BATCH_SIZE.min(spray_addrs.len());
+        for _ in 0..count {
+            let target = spray_addrs[spray_cursor];
+            spray_cursor = (spray_cursor + 1) % spray_addrs.len();
+            if socket.send_to(&probe, target).await.is_ok() {
+                probes_sent += 1;
+            }
+        }
+        log::info!(
+            "UDP predicted punch started: base={}, listen={}, spray_pool={}, max_time={:?}",
+            peer_addr,
+            listen,
+            spray_addrs.len(),
+            max_time
+        );
+    }
+
+    let tm = Instant::now();
+    let deadline = tm + max_time;
+    let phase2_at = if spray && peer_addr.is_ipv4() && max_time > Duration::from_millis(700) {
+        Some(tm + Duration::from_millis(450))
+    } else {
+        None
+    };
+    let mut next_probe = tm + retry_interval;
+    let mut enter_phase2 = false;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!(
+                    "UDP predicted punch timed out (base={peer_addr}, locked={locked_peer:?}), {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed"
+                );
+            }
+            _ = async {
+                match phase2_at {
+                    Some(at) if locked_peer.is_none() => tokio::time::sleep_until(at).await,
+                    _ => std::future::pending::<()>().await,
+                }
+            } => {
+                enter_phase2 = true;
+                break;
+            }
+            _ = tokio::time::sleep_until(next_probe) => {
+                if let Some(target) = locked_peer {
+                    socket.send_to(&probe, target).await.ok();
+                    probes_sent += 1;
+                } else {
+                    socket.send_to(&probe, peer_addr).await.ok();
+                    probes_sent += 1;
+                    if !spray_addrs.is_empty() {
+                        let count = BATCH_SIZE.min(spray_addrs.len());
+                        for _ in 0..count {
+                            let target = spray_addrs[spray_cursor];
+                            spray_cursor = (spray_cursor + 1) % spray_addrs.len();
+                            if socket.send_to(&probe, target).await.is_ok() {
+                                probes_sent += 1;
+                            }
+                        }
+                    }
+                }
+                retry_interval = std::cmp::min(retry_interval.mul_f64(1.4), max_interval);
+                next_probe = Instant::now() + retry_interval;
+            }
+            res = socket.recv_from(&mut data) => match res {
+                Err(e) => {
+                    recv_errors += 1;
+                    if recv_errors == 1 {
+                        log::debug!("UDP predicted punch recv_from error (treated as loss): {e}");
+                    }
+                    hbb_common::sleep(0.01).await;
+                }
+                Ok((n, src_addr)) => {
+                    let same_ip = src_addr.ip() == peer_addr.ip();
+                    let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                    if ack == Some(tid) {
+                        if !same_ip {
+                            log::info!(
+                                "UDP predicted punch accepted multi-egress ACK: base={peer_addr} -> actual={src_addr}"
+                            );
+                        }
+                        locked_peer = Some(src_addr);
+                        if !listen {
+                            log::info!(
+                                "UDP predicted punch confirmed: base={peer_addr} -> actual={src_addr} in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                                tm.elapsed()
+                            );
+                            socket.connect(src_addr).await?;
+                            return Ok((socket, None));
+                        }
+                        acked = true;
+                    } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                        let allow_probe = same_ip || locked_peer.is_none();
+                        if !allow_probe {
+                            continue;
+                        }
+                        if locked_peer != Some(src_addr) {
+                            log::info!(
+                                "UDP predicted punch locked peer addr: base={peer_addr} -> actual={src_addr} (same_ip={same_ip})"
+                            );
+                            locked_peer = Some(src_addr);
+                        }
+                        probes_seen += 1;
+                        socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), src_addr).await.ok();
+                        if !acked {
+                            socket.send_to(&probe, src_addr).await.ok();
+                            probes_sent += 1;
+                        }
+                    } else if ack.is_none() && n > 0 && (same_ip || locked_peer == Some(src_addr)) {
+                        log::info!(
+                            "UDP predicted punch confirmed by {n} bytes of peer data from {src_addr} (base={peer_addr}) in {:?}, {probes_sent} probes sent",
+                            tm.elapsed()
+                        );
+                        socket.connect(src_addr).await?;
+                        return Ok((socket, Some(bytes::BytesMut::from(&data[..n]))));
+                    }
+                }
+            }
+        }
+    }
+
+    if !enter_phase2 {
+        bail!("UDP predicted punch exited unexpectedly");
+    }
+
+    // Phase 2: Birthday-attack multi-socket escalation (32 extra ephemeral sockets).
+    const BIRTHDAY_SOCKETS: usize = 32;
+    let mut sockets: Vec<Arc<UdpSocket>> = Vec::with_capacity(1 + BIRTHDAY_SOCKETS);
+    sockets.push(socket);
+    for _ in 0..BIRTHDAY_SOCKETS {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+            sockets.push(Arc::new(s));
+        }
+    }
+    let (rx_tx, mut rx_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>, SocketAddr)>(128);
+    let mut handles = Vec::with_capacity(sockets.len());
+    for (idx, sock) in sockets.iter().enumerate() {
+        let sock = sock.clone();
+        let tx = rx_tx.clone();
+        handles.push(tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                match sock.recv_from(&mut buf).await {
+                    Ok((n, src)) => {
+                        if tx.send((idx, buf[..n].to_vec(), src)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        hbb_common::sleep(0.01).await;
+                    }
+                }
+            }
+        }));
+    }
+    drop(rx_tx);
+    let abort_guard = AbortOnDrop(handles);
+
+    log::info!(
+        "UDP birthday punch Phase 2 escalated: sockets={}, base={}, remaining={:?}",
+        sockets.len(),
+        peer_addr,
+        deadline.saturating_duration_since(Instant::now())
+    );
+
+    let mut rng_state = tid ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_rand_port = || -> u16 {
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        1024 + ((rng_state >> 32) as u16 % (u16::MAX - 1024))
+    };
+
+    let mut locked: Option<(usize, SocketAddr)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                drop(abort_guard);
+                bail!(
+                    "UDP birthday/predicted punch timed out (base={peer_addr}, locked={locked:?}), {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}"
+                );
+            }
+            _ = tick.tick() => {
+                if let Some((idx, target)) = locked {
+                    sockets[idx].send_to(&probe, target).await.ok();
+                    probes_sent += 1;
+                } else {
+                    // Primary socket keeps probing base + sequential + random ports.
+                    sockets[0].send_to(&probe, peer_addr).await.ok();
+                    probes_sent += 1;
+                    if !spray_addrs.is_empty() {
+                        for _ in 0..8 {
+                            let target = spray_addrs[spray_cursor];
+                            spray_cursor = (spray_cursor + 1) % spray_addrs.len();
+                            if sockets[0].send_to(&probe, target).await.is_ok() {
+                                probes_sent += 1;
+                            }
+                        }
+                    }
+                    for _ in 0..8 {
+                        let mut addr = peer_addr;
+                        addr.set_port(next_rand_port());
+                        if sockets[0].send_to(&probe, addr).await.is_ok() {
+                            probes_sent += 1;
+                        }
+                    }
+                    // Extra ephemeral sockets probe base (for Cone/Sequential peers)
+                    // plus 1 random port each (for Symmetric birthday collision).
+                    for s in sockets.iter().skip(1) {
+                        if s.send_to(&probe, peer_addr).await.is_ok() {
+                            probes_sent += 1;
+                        }
+                        let mut addr = peer_addr;
+                        addr.set_port(next_rand_port());
+                        if s.send_to(&probe, addr).await.is_ok() {
+                            probes_sent += 1;
+                        }
+                    }
+                }
+            }
+            Some((idx, pkt, src_addr)) = rx_rx.recv() => {
+                let same_ip = src_addr.ip() == peer_addr.ip();
+                let ack = punch_tid(&pkt, &PUNCH_ACK);
+                if ack == Some(tid) {
+                    locked = Some((idx, src_addr));
+                    if !listen {
+                        log::info!(
+                            "UDP birthday/predicted punch confirmed on sock#{idx}: base={peer_addr} -> actual={src_addr} in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                            tm.elapsed()
+                        );
+                        drop(abort_guard);
+                        tokio::task::yield_now().await;
+                        let win = sockets[idx].clone();
+                        win.connect(src_addr).await?;
+                        return Ok((win, None));
+                    }
+                    acked = true;
+                } else if let Some(peer_tid) = punch_tid(&pkt, &PUNCH_PROBE) {
+                    let allow_probe = same_ip || locked.is_none();
+                    if !allow_probe {
+                        continue;
+                    }
+                    if locked != Some((idx, src_addr)) {
+                        log::info!(
+                            "UDP birthday/predicted punch locked on sock#{idx}: base={peer_addr} -> actual={src_addr} (same_ip={same_ip})"
+                        );
+                        locked = Some((idx, src_addr));
+                    }
+                    probes_seen += 1;
+                    sockets[idx]
+                        .send_to(&punch_packet(&PUNCH_ACK, peer_tid), src_addr)
+                        .await
+                        .ok();
+                    if !acked {
+                        sockets[idx].send_to(&probe, src_addr).await.ok();
+                        probes_sent += 1;
+                    }
+                } else if ack.is_none() && !pkt.is_empty() && (same_ip || locked == Some((idx, src_addr))) {
+                    log::info!(
+                        "UDP birthday/predicted punch confirmed by {} bytes of peer data on sock#{idx} from {src_addr} (base={peer_addr}) in {:?}, {probes_sent} probes sent",
+                        pkt.len(),
+                        tm.elapsed()
+                    );
+                    drop(abort_guard);
+                    tokio::task::yield_now().await;
+                    let win = sockets[idx].clone();
+                    win.connect(src_addr).await?;
+                    return Ok((win, Some(bytes::BytesMut::from(&pkt[..]))));
                 }
             }
         }

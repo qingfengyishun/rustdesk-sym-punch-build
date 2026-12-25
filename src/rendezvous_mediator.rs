@@ -1141,11 +1141,28 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
-        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
+        let symmetric = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+            || Config::get_nat_type() == NatType::SYMMETRIC as i32;
+        // Port-prediction PoC: with the option on (both ends must enable it;
+        // the controller's setting cannot be signalled through stock hbbs), a
+        // symmetric NAT no longer forces an immediate relay. The UDP punch
+        // below runs instead, so the controller can spray the predicted port
+        // range while this side punches from its own socket.
+        let port_prediction = crate::get_port_prediction_enabled();
+        if symmetric && port_prediction {
+            log::info!(
+                "port prediction: symmetric punch allowed, nat_port_step={}",
+                crate::get_nat_port_step()
+            );
+        }
+        let relay_v4 = (symmetric && !port_prediction)
             || relay
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
-        let punch_udp = !relay_v4 && ph.udp_port > 0;
+        let punch_udp = !relay_v4
+            && ph.udp_port > 0
+            && !crate::is_udp_disabled()
+            && !Config::is_proxy()
+            && !use_ws();
         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
@@ -1194,12 +1211,26 @@ impl RendezvousMediator {
             version: crate::VERSION.to_owned(),
             socket_addr_v6,
             webrtc_sdp_answer,
+            // GitHub-build variant: stock hbb_common has no nat_port_step
+            // field, so the sampled step stays local (it is in the log line
+            // above) and the controller always assumes a step of 1.
             ..Default::default()
         };
-        if ph.udp_port > 0 {
+        if ph.udp_port > 0 && punch_udp {
             peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
-                .await?;
+            // Spray whenever either side is SYMMETRIC or still UNKNOWN_NAT.
+            let spray = port_prediction
+                && (ph.nat_type.enum_value() != Ok(NatType::ASYMMETRIC)
+                    || Config::get_nat_type() != NatType::ASYMMETRIC as i32);
+            let max_time = if spray {
+                Duration::from_millis(crate::get_port_prediction_timeout_ms())
+            } else {
+                Duration::from_secs(3)
+            };
+            self.punch_udp_hole_with_opts(
+                peer_addr, server, msg_punch, meta, slot_udp, spray, max_time,
+            )
+            .await?;
             return Ok(());
         }
         if !ph.webrtc_sdp_offer.is_empty() {
@@ -1220,6 +1251,27 @@ impl RendezvousMediator {
         let mut socket = {
             let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
+            if crate::is_tun_proxy_addr(local_addr) {
+                log::info!(
+                    "TUN proxy local addr {} detected on controlled side, falling back to relay instead of TCP punch",
+                    local_addr
+                );
+                drop(socket);
+                let uuid = Uuid::new_v4().to_string();
+                return self
+                    .create_relay(
+                        msg_punch.socket_addr.into(),
+                        msg_punch.relay_server,
+                        uuid,
+                        server,
+                        true,
+                        true,
+                        msg_punch.socket_addr_v6,
+                        msg_punch.webrtc_sdp_answer,
+                        meta,
+                    )
+                    .await;
+            }
             // key important here for punch hole to tell my gateway incoming peer is safe.
             // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
             // `local_addr` itself is shared, not exclusive - every socket here binds it with the
@@ -1257,6 +1309,28 @@ impl RendezvousMediator {
         meta: ConnectionMeta,
         slot: Option<PunchSlot>,
     ) -> ResultType<()> {
+        self.punch_udp_hole_with_opts(
+            peer_addr,
+            server,
+            msg_punch,
+            meta,
+            slot,
+            false,
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
+    async fn punch_udp_hole_with_opts(
+        &self,
+        peer_addr: SocketAddr,
+        server: ServerPtr,
+        msg_punch: PunchHoleSent,
+        meta: ConnectionMeta,
+        slot: Option<PunchSlot>,
+        spray: bool,
+        max_time: Duration,
+    ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
@@ -1283,13 +1357,15 @@ impl RendezvousMediator {
                 socket.send_to(&data, addr).await.ok();
             }
         });
-        udp_nat_listen(
+        udp_nat_listen_predicted(
             socket_cloned.clone(),
             peer_addr,
             peer_addr,
             server,
             meta,
             slot,
+            spray,
+            max_time,
         )
         .await?;
         Ok(())
@@ -1529,6 +1605,45 @@ async fn start_ipv6(
     Default::default()
 }
 
+async fn udp_nat_listen_predicted(
+    socket: Arc<tokio::net::UdpSocket>,
+    peer_addr: SocketAddr,
+    peer_addr_v4: SocketAddr,
+    server: ServerPtr,
+    meta: ConnectionMeta,
+    slot: PunchSlot,
+    spray: bool,
+    max_time: Duration,
+) -> ResultType<()> {
+    let tm = Instant::now();
+    let socket_cloned = socket.clone();
+    let func = async {
+        // Keep socket unconnected during punch so symmetric-NAT peers whose
+        // external port shifted from `peer_addr.port()` are not dropped by the
+        // kernel. `punch_udp_predicted` connects `socket` to the actual peer
+        // address once the handshake succeeds.
+        let (winning_socket, init_packet) =
+            crate::punch_udp_predicted(socket, peer_addr, true, spray, max_time).await?;
+        let stream = crate::kcp_stream::KcpStream::accept(
+            winning_socket,
+            Duration::from_millis(3000),
+            init_packet,
+        )
+        .await?;
+        drop(slot);
+        crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
+        Ok(())
+    };
+    func.await.map_err(|e: anyhow::Error| {
+        anyhow::anyhow!(
+            "Stop listening (predicted) on {:?} for remote {peer_addr} with KCP, {:?} elapsed: {e}",
+            socket_cloned.local_addr(),
+            tm.elapsed()
+        )
+    })?;
+    Ok(())
+}
+
 async fn udp_nat_listen(
     socket: Arc<tokio::net::UdpSocket>,
     peer_addr: SocketAddr,
@@ -1544,7 +1659,7 @@ async fn udp_nat_listen(
         let init_packet = crate::punch_udp(socket.clone(), true).await?;
         let stream = crate::kcp_stream::KcpStream::accept(
             socket,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
+            Duration::from_millis(3000),
             init_packet,
         )
         .await?;

@@ -27,13 +27,32 @@ static KCP_RECV_ERR_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
 
 impl KcpStream {
-    // Opt in to KCP's built-in congestion window (nc=0) instead of the pure turbo profile
-    // (nc=1) that has always shipped; see `get_kcp_cc_enabled` for why this is not the default.
-    // Sender-side only, so no wire negotiation is needed and either peer may run either profile.
-    // Requires kcp-sys from the `rustdesk-patches` branch, which wires the config factory into
-    // connection setup (on older revs the factory was stored but never consulted).
+    // KCP congestion window (nc=0) instead of the pure turbo profile (nc=1).
+    // Upstream keeps this opt-in because the right choice depends on why
+    // packets are lost; this build defaults it ON (explicit "N" on
+    // allow-kcp-congestion-control restores turbo) because the target link —
+    // consumer broadband, symmetric NAT, direct UDP when the punch lands —
+    // loses packets to self-inflicted queueing far more than to random
+    // corruption, and nc=1 deepens exactly that: the encoder keeps sending
+    // at full rate into a full queue, retransmits pile up behind it, and the
+    // picture mosaics while delay balloons. With nc=0 KCP backs its window
+    // off, which also gives the delay-based video QoS a queue it can
+    // actually drain. Sender-side only, so no wire negotiation is needed and
+    // either peer may run either profile. Requires kcp-sys from the
+    // `rustdesk-patches` branch, which wires the config factory into
+    // connection setup (on older revs the factory was stored but never
+    // consulted).
     fn apply_kcp_config(endpoint: &mut KcpEndpoint) {
-        if crate::get_kcp_cc_enabled() {
+        let cc = config::Config::get_option(base::config::keys::OPTION_ALLOW_KCP_CC) != "N";
+        log::info!(
+            "KCP profile: {}",
+            if cc {
+                "congestion window on (nc=0)"
+            } else {
+                "turbo, congestion window off (nc=1)"
+            }
+        );
+        if cc {
             endpoint.set_kcp_config_factory(Box::new(|conv| {
                 let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
                 config.nc = Some(0);
